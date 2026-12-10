@@ -39,6 +39,9 @@
 
 set -u
 
+# A cleaned environment may have no HOME: take it from the user database.
+[ -n "${HOME:-}" ] || HOME=~
+
 # Where the app is installed. `make install` rewrites this line with the real
 # path: ~/Applications/Chaperone.app by default,
 # /Applications/MacPorts/Chaperone.app under MacPorts.
@@ -180,12 +183,37 @@ echo "status=$status"
 # kill_unstarted).
 app_args=(--cwd "$cwd" --log "$log" --status "$status" -- "$script")
 
+# Prints the pid of each running process that is a Chaperone instance with
+# exactly these app options (whatever script arguments follow), one per
+# line, and fails if the processes cannot be listed. pgrep, not ps: /bin/ps
+# is setuid root, and a sandbox (sandbox-exec, which MacPorts runs its
+# builds and tests under, as some agent tools run their commands) refuses
+# to run it, while pgrep lists your own processes with no privileges.
+# pgrep exits 1 when nothing matches, and 2 or 3 on an error.
+instances() {
+    local needle=" ${app_args[*]}" out pid args
+    out="$(/usr/bin/pgrep -lf -- '/Contents/MacOS/' 2>/dev/null)"
+    [ $? -le 1 ] || return 1
+    while read -r pid args; do
+        case "$pid" in ''|*[!0-9]*) continue ;; esac
+        case "$args" in
+            */Contents/MacOS/*"$needle"|*/Contents/MacOS/*"$needle "*) echo "$pid" ;;
+        esac
+    done <<< "$out"
+}
+
+# With --wait, note the instances already running with these very
+# arguments before this call's open: kill_unstarted must never take one of
+# them for the instance this call launched.
+if [ "$wait_for_end" = 1 ]; then
+    before="$(instances)" && before=" $(echo $before) " || before=""
+fi
+
 # -n: a new instance every time, so runs can overlap.
 # -g: start in the background; the app is LSBackgroundOnly anyway.
 # Everything after --args reaches the app's argv unchanged.
 # CHAPERONE_OPEN replaces /usr/bin/open for the tests (test/run.sh), which
 # must not launch anything through LaunchServices.
-launched="$(date +%s)"
 ${launcher[@]+"${launcher[@]}"} "${CHAPERONE_OPEN:-/usr/bin/open}" -n -g -a "$app" ${env_args[@]+"${env_args[@]}"} \
     --args "${app_args[@]}" "$@" \
     || { echo "chaperone: open failed" >&2; exit 125; }
@@ -213,18 +241,6 @@ finish_if_done() {
     esac
 }
 
-# Prints the seconds in a ps etime value: [[dd-]hh:]mm:ss.
-seconds() {
-    local e="$1" d=0 h=0 m s
-    case "$e" in *-*) d="${e%%-*}"; e="${e#*-}" ;; esac
-    case "$e" in
-        *:*:*) h="${e%%:*}"; e="${e#*:}" ;;
-    esac
-    m="${e%%:*}"
-    s="${e#*:}"
-    echo $(( 10#$d * 86400 + 10#$h * 3600 + 10#$m * 60 + 10#$s ))
-}
-
 # Kills the instance this call launched if it never started, and prints its
 # pid on stderr. An instance that never starts sits stopped at launch, before
 # any of Chaperone's code runs, and stays that way for good (see "A run never
@@ -232,20 +248,22 @@ seconds() {
 #
 # The instance is told apart from every other process by its arguments
 # (the --cwd, --log, --status and script this call passed, which include the
-# status file the shim has just emptied) and by its age (launched no earlier
-# than this call's open). Each one found is stopped, and killed only if the
-# status file is still empty: the app writes app= before anything else, and
-# once stopped it cannot write it, so an instance that has started is never
-# killed (it is let go again instead).
+# status file the shim has just emptied; see instances) and by being new: one
+# that was already running before this call's open (in $before) is never
+# touched. Each one found is stopped, and killed only if the status file is
+# still empty: the app writes app= before anything else, and once stopped
+# it cannot write it, so an instance that has started is never killed (it
+# is let go again instead). If the processes cannot be listed, now or before
+# the open, nothing is killed and the shim says so.
 kill_unstarted() {
-    local needle=" ${app_args[*]}" now pid etime args killed=""
-    now="$(date +%s)"
-    while read -r pid etime args; do
-        case "$args" in
-            */Contents/MacOS/*"$needle"|*/Contents/MacOS/*"$needle "*) ;;
-            *) continue ;;
-        esac
-        [ "$(seconds "$etime")" -le $(( now - launched + 1 )) ] || continue
+    local found pid killed=""
+    if [ -z "$before" ] || ! found="$(instances)"; then
+        echo "chaperone: cannot list processes, so the instance that never started was not killed" \
+             "(find it with: ps -axo pid,stat,args | grep '[C]haperone.app/Contents/MacOS')" >&2
+        return 0
+    fi
+    for pid in $found; do
+        case "$before" in *" $pid "*) continue ;; esac
         [ ! -s "$status" ] || return 0
         kill -STOP "$pid" 2>/dev/null || continue
         if [ -s "$status" ]; then
@@ -253,7 +271,7 @@ kill_unstarted() {
             return 0
         fi
         kill -KILL "$pid" 2>/dev/null && killed="$killed $pid"
-    done < <(ps -axww -o pid=,etime=,args= 2>/dev/null)
+    done
     [ -z "$killed" ] || echo "chaperone: killed the instance that never started (pid${killed})" >&2
 }
 

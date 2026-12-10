@@ -388,30 +388,45 @@ fake_pid() {
     tail -n 1 "$FAKE_PIDFILE" 2>/dev/null
 }
 
-# alive PID: the process exists and is not a zombie.
-alive() { ps -o stat= -p "$1" 2>/dev/null | grep -qv Z; }
+# alive PID: the process is still there; gone PID: it has ended. Both use
+# kill -0, not ps: /bin/ps is setuid root, and the sandbox MacPorts runs
+# `port test` in refuses to run it, so `ps -p` finds nothing there and
+# every process looked dead. Every fake instance is a child of launchd, not
+# of this script (see start_decoy), so launchd reaps it as soon as it ends
+# and kill -0 never sees a zombie; the short waits only cover that reaping.
+alive() { sleep 0.5; kill -0 "$1" 2>/dev/null; }
+gone() {
+    for _ in $(seq 1 20); do
+        kill -0 "$1" 2>/dev/null || return 0
+        sleep 0.1
+    done
+    return 1
+}
+
+# The status file the shim tests use: not_ok shows it, not the app tests' one.
+st="$work/fake/status"
 
 # Decoys that must survive: a frozen instance of another run (another status
 # file), and one with this run's very arguments that is older than this
 # call's launch.
-fstatus="$work/fake/status"
+# Each is started in a subshell that exits at once, so it is launchd's
+# child, like a real instance, and not this script's (see alive).
+fstatus="$st"
 flog="$work/fake/log"
-rm -f "$FAKE_PIDFILE"
-FAKE_MODE=frozen "$fake_app/Contents/MacOS/chaperone-app" \
-    --cwd "$work" --log "$flog" --status "$work/fake/other-status" -- "$allowed/ok.sh" &
-other="$(fake_pid)"
-rm -f "$FAKE_PIDFILE"
-FAKE_MODE=frozen "$fake_app/Contents/MacOS/chaperone-app" \
-    --cwd "$work" --log "$flog" --status "$fstatus" -- "$allowed/ok.sh" &
-older="$(fake_pid)"
-sleep 3
+start_decoy() {
+    rm -f "$FAKE_PIDFILE"
+    ( FAKE_MODE=frozen "$fake_app/Contents/MacOS/chaperone-app" "$@" </dev/null >/dev/null 2>&1 & )
+    fake_pid
+}
+other="$(start_decoy --cwd "$work" --log "$flog" --status "$work/fake/other-status" -- "$allowed/ok.sh")"
+older="$(start_decoy --cwd "$work" --log "$flog" --status "$fstatus" -- "$allowed/ok.sh")"
 
 rm -f "$FAKE_PIDFILE"
 err="$(CHAPERONE_START_LIMIT=1 fake_shim frozen --wait --cwd "$work" --log "$flog" --status "$fstatus" \
     -- "$allowed/ok.sh" 2>&1 >/dev/null)"
 code=$?
 frozen="$(fake_pid)"
-if [ "$code" = 125 ] && [ -n "$frozen" ] && ! alive "$frozen"; then
+if [ "$code" = 125 ] && [ -n "$frozen" ] && gone "$frozen"; then
     ok "shim: --wait kills the instance that never started, then exits 125"
 else
     not_ok "shim: --wait kills the instance that never started, then exits 125" "exit $code, pid $frozen, stderr: $err"
@@ -427,8 +442,8 @@ else
     not_ok "shim: instances of other runs, and older ones with the same arguments, are left alone" \
         "other $other alive: $(alive "$other" && echo yes || echo no), older $older alive: $(alive "$older" && echo yes || echo no)"
 fi
+[ -n "$frozen" ] && kill -KILL "$frozen" 2>/dev/null
 kill -KILL "$other" "$older" 2>/dev/null
-wait "$other" "$older" 2>/dev/null
 
 # A caller that stops the shim (SIGTERM) before the app starts gets the same
 # cleanup; once the app has started, stopping the shim leaves the run alone.
@@ -441,7 +456,7 @@ sleep 1
 kill -TERM "$shim_pid"
 wait "$shim_pid"
 code=$?
-if [ "$code" = 143 ] && [ -n "$frozen" ] && ! alive "$frozen"; then
+if [ "$code" = 143 ] && [ -n "$frozen" ] && gone "$frozen"; then
     ok "shim: SIGTERM to a waiting shim kills the instance that never started"
 else
     not_ok "shim: SIGTERM to a waiting shim kills the instance that never started" "exit $code, pid $frozen"
