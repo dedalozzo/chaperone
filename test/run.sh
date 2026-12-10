@@ -14,7 +14,9 @@
 # RELEASE_APP_BINARY is the real build: the tests check that it is signed
 # with the Hardened Runtime and has no trace of the test hook.
 #
-# Everything happens in build/test/work, which is recreated on each run.
+# Everything happens in a fresh directory under $TMPDIR (mktemp -d), removed
+# when the script exits. Not inside the checkout: a checkout under
+# ~/Documents would make macOS ask for Documents access on every run.
 # Written for /bin/bash 3.2, like the shim.
 
 set -u
@@ -24,9 +26,8 @@ release="$2"
 here="$(cd "$(dirname "$0")/.." && pwd -P)"
 shim="$here/chaperone"
 
-work="$here/build/test/work"
-rm -rf "$work"
-mkdir -p "$work"
+work="$(mktemp -d "${TMPDIR:-/tmp}/chaperone-test.XXXXXX")" || exit 1
+trap 'rm -rf "$work"' EXIT
 work="$(cd "$work" && pwd -P)"   # the real path, as Chaperone resolves it
 chmod 755 "$work"
 

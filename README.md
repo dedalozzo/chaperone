@@ -267,7 +267,7 @@ chaperone --wait --log /tmp/probe.log -- /abs/allowed/probe.sh; cat /tmp/probe.l
 make test
 ```
 
-`test/run.sh` runs a test build of the app directly, without `open`. That build is compiled with `-D CHAPERONE_TESTING`, which makes it read its allowlist from `$CHAPERONE_TEST_ALLOWLIST`. So the tests never touch your allowlist, and need neither Developer Tools nor a launch through LaunchServices. They cover:
+`test/run.sh` runs a test build of the app directly, without `open`. That build is compiled with `-D CHAPERONE_TESTING`, which makes it read its allowlist from `$CHAPERONE_TEST_ALLOWLIST`. So the tests never touch your allowlist, and need neither Developer Tools nor a launch through LaunchServices. The test build has its own bundle identifier (`io.github.dedalozzo.chaperone.test`), so macOS keeps its privacy permissions apart from the installed app's, and the tests work in a temporary directory under `$TMPDIR`, removed afterwards, so they don't need Documents access even when the checkout is in `~/Documents`. They cover:
 - the allowlist rules and every refusal;
 - arguments, stdin, the working directory and the log;
 - the status file, including mode 0600 and symlinks refused;

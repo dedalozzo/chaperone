@@ -74,9 +74,16 @@ $(APP): src/main.swift Info.plist icon/Chaperone.icns
 # with -D CHAPERONE_TESTING so it reads its allowlist from
 # $CHAPERONE_TEST_ALLOWLIST instead of yours. That copy is never installed.
 # The script also checks that the real build has no trace of that hook.
+#
+# The copy gets its own bundle identifier, io.github.dedalozzo.chaperone.test,
+# in its copy of Info.plist (the real one is left alone). macOS keeps privacy
+# permissions such as Files & Folders per bundle identifier: with the same
+# one, the test copy and the installed app would share one entry, and each
+# Allow given to one would be lost by the other.
 test: all
 	mkdir -p build/test/Chaperone.app/Contents/MacOS
 	cp Info.plist build/test/Chaperone.app/Contents/Info.plist
+	/usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier $(BUNDLEID).test' build/test/Chaperone.app/Contents/Info.plist
 	swiftc -O -D CHAPERONE_TESTING -o build/test/Chaperone.app/Contents/MacOS/chaperone-app src/main.swift
 	codesign --force --sign - --options runtime --identifier $(BUNDLEID).test build/test/Chaperone.app
 	test/run.sh build/test/Chaperone.app/Contents/MacOS/chaperone-app $(BIN)
