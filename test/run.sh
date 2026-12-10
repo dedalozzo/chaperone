@@ -41,10 +41,13 @@ st="$work/status"
 log="$work/log"
 passed=0
 failed=0
+skipped=0
 
 # --- Helpers -----------------------------------------------------------------
 
 ok() { passed=$((passed + 1)); echo "ok - $1"; }
+# skip DESC REASON: a test this environment cannot run (TAP's # SKIP).
+skip() { skipped=$((skipped + 1)); echo "ok - $1 # SKIP $2"; }
 not_ok() {
     failed=$((failed + 1))
     echo "not ok - $1"
@@ -259,27 +262,51 @@ fi
 # launch outlives the app and poisons its pid for Apple events (see
 # "Checking in with appleeventsd" in src/main.swift). Checked in
 # appleeventsd's own log, not by sending an Apple event: one sent to a live
-# Chaperone could make macOS ask for Automation consent. Needs the GUI login
-# session `make test` normally runs in.
-rm -f "$st" "$log"
-"$app" --status "$st" --log "$log" -- "$allowed/ok.sh"
-app_pid="$(sed -n 's/^app=//p' "$st")"
-ae=""
-for _ in 1 2 3 4 5; do
-    sleep 1
-    ae="$(/usr/bin/log show --last 1m --info --style compact \
-        --predicate "process == \"appleeventsd\" AND eventMessage CONTAINS \"peer-pid=$app_pid\"" 2>/dev/null)"
-    echo "$ae" | grep -q 'unregistering' && break
-done
-if echo "$ae" | grep -q 'command=kAECheckinApp'; then
-    ok "the app checks in with appleeventsd"
+# Chaperone could make macOS ask for Automation consent.
+#
+# That needs the GUI login session `make test` normally runs in, and a user
+# who may read the unified log: `log show` wants an admin (or root), and the
+# store, /var/db/diagnostics, is root:admin 0750. `sudo port test` runs the
+# tests as the unprivileged `macports` user: the app still checks in there,
+# but its log cannot be read, so both tests are skipped (with the reason)
+# rather than failed. In a normal `make test` they run as before.
+ae_skip=""
+session="$(launchctl managername 2>/dev/null)"
+if [ "$session" != Aqua ]; then
+    ae_skip="not in a GUI login session (launchd session: ${session:-unknown})"
+elif [ ! -r /var/db/diagnostics ] || [ ! -x /var/db/diagnostics ]; then
+    ae_skip="$(id -un) cannot read the unified log store (/var/db/diagnostics)"
 else
-    not_ok "the app checks in with appleeventsd" "no kAECheckinApp from pid $app_pid in appleeventsd's log"
+    probe="$(/usr/bin/log show --last 1s --style compact --predicate 'process == "appleeventsd"' 2>&1 >/dev/null)"
+    code=$?
+    if [ "$code" != 0 ] || [ -n "$probe" ]; then
+        ae_skip="$(id -un) cannot run /usr/bin/log show (exit $code: $(echo "$probe" | head -n 1))"
+    fi
 fi
-if echo "$ae" | grep -q 'so unregistering any application with that pid'; then
-    ok "appleeventsd unregisters its pid once it exits"
+if [ -n "$ae_skip" ]; then
+    skip "the app checks in with appleeventsd" "$ae_skip"
+    skip "appleeventsd unregisters its pid once it exits" "$ae_skip"
 else
-    not_ok "appleeventsd unregisters its pid once it exits" "no unregistering line for pid $app_pid"
+    rm -f "$st" "$log"
+    "$app" --status "$st" --log "$log" -- "$allowed/ok.sh"
+    app_pid="$(sed -n 's/^app=//p' "$st")"
+    ae=""
+    for _ in 1 2 3 4 5; do
+        sleep 1
+        ae="$(/usr/bin/log show --last 1m --info --style compact \
+            --predicate "process == \"appleeventsd\" AND eventMessage CONTAINS \"peer-pid=$app_pid\"" 2>&1)"
+        echo "$ae" | grep -q 'unregistering' && break
+    done
+    if echo "$ae" | grep -q 'command=kAECheckinApp'; then
+        ok "the app checks in with appleeventsd"
+    else
+        not_ok "the app checks in with appleeventsd" "no kAECheckinApp from pid $app_pid in appleeventsd's log"
+    fi
+    if echo "$ae" | grep -q 'so unregistering any application with that pid'; then
+        ok "appleeventsd unregisters its pid once it exits"
+    else
+        not_ok "appleeventsd unregisters its pid once it exits" "no unregistering line for pid $app_pid"
+    fi
 fi
 
 # --- The release build -------------------------------------------------------
@@ -439,5 +466,5 @@ fi
 # --- Summary -----------------------------------------------------------------
 
 echo
-echo "$passed passed, $failed failed"
+echo "$passed passed, $failed failed, $skipped skipped"
 [ "$failed" = 0 ]

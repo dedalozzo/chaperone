@@ -272,7 +272,7 @@ make test
 - arguments, stdin, the working directory and the log;
 - the status file, including mode 0600 and symlinks refused;
 - signal forwarding to the whole process group;
-- the check-in with appleeventsd, and appleeventsd unregistering the app's pid once it exits (read from appleeventsd's log; needs the GUI login session `make test` normally runs in);
+- the check-in with appleeventsd, and appleeventsd unregistering the app's pid once it exits (read from appleeventsd's log; needs the GUI login session `make test` normally runs in, and a user who can run `log show`, which wants an admin. Where that is missing, as under `sudo port test`, which runs the tests as the unprivileged `macports` user, these two are reported as `ok - … # SKIP <reason>` and counted as skipped, not passed);
 - the shim's option handling;
 - the shim's cleanup of an instance that never starts, against a stand-in for `open` and the app (`CHAPERONE_OPEN`, `CHAPERONE_START_LIMIT`): it is killed when `--wait` gives up or the shim is stopped, while instances of other runs, and one that has started, are left alone.
 
