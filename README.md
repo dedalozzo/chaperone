@@ -120,7 +120,7 @@ A refusal writes `refused=<reason>` followed by `exit=126`. Refusals also go to 
 
 (In zsh, a bare `log` is a builtin: use `/usr/bin/log`.)
 
-Each `chaperone` call starts a separate Chaperone instance (`open -n`), so runs can overlap. Without `--wait` the shim returns at once and the run carries on: it does not depend on the shell that started it. With `--wait` you can still run the shim detached (e.g. in the background of an agent session) and collect the exit code when it ends. Killing the shim never stops the run.
+Each `chaperone` call starts a separate Chaperone instance (`open -n`), so runs can overlap. Without `--wait` the shim returns at once and the run carries on: it does not depend on the shell that started it. With `--wait` you can still run the shim detached (e.g. in the background of an agent session) and collect the exit code when it ends. Killing the shim never stops a run that has started. One that never started is cleaned up: see [A run never starts](#troubleshooting).
 
 To stop a run, send SIGTERM (or SIGINT, SIGHUP) to the `app=` pid. Chaperone forwards it to the script's process group, then records `signal=<n>`.
 
@@ -185,6 +185,8 @@ Listing an app under Developer Tools tells macOS not to malware-scan what that a
 **Every launch is scanned again after an upgrade.** The new build has a new code hash: remove Chaperone from Developer Tools and add it again.
 
 **Apps show their Open panel instead of the file or URL you opened (Chaperone 1.0.1 and earlier).** Those versions never checked in as an app, so appleeventsd kept a record for every run after it quit, and would not replace it. When another app later got the same pid, its first Apple event (open this file, open this URL) went to the dead Chaperone and was lost. Chaperone now checks in with appleeventsd at startup (it still uses no AppKit and has no window, Dock icon or event loop), so appleeventsd drops its record when it exits. Records left by an older version stay until appleeventsd restarts: log out and back in, or restart the Mac.
+
+**A run never starts: "Chaperone did not start within 300 s" (exit 125).** LaunchServices launched the instance but never let it run: it sits stopped (state `T` in `ps`) before any of Chaperone's code, so the status file stays empty. The cause seen so far is outside Chaperone. LaunchServices keeps records of some apps after they quit (`lsappinfo list` shows them as `(terminated)`; an app launched over and over, like a GUI-automation driver, can leave hundreds). When a new Chaperone gets the pid of such a record, its check-in with LaunchServices fails ("Found mismatched pidversion" in the unified log) and it is never resumed. Any app launched onto such a pid would freeze the same way; Chaperone is just launched far more often. With `--wait`, the shim then kills that instance (found by its exact `--cwd`, `--log`, `--status` and script arguments, and its age) before exiting 125, and does the same if it is stopped with SIGTERM, SIGINT or SIGHUP while still waiting for the app to start. It never kills an instance that has written to the status file. Without `--wait` the shim has already returned and nothing cleans up: list frozen instances with `ps -axo pid,stat,lstart,args | grep '[C]haperone.app/Contents/MacOS'` (state `T`) and kill them. Retrying the run gets a new pid and almost always works. The stale records should go away when launchservicesd restarts: log out and back in, or restart the Mac.
 
 **The reason for any refusal** is in the status file (`refused=` line) and in the unified log:
 
@@ -271,7 +273,8 @@ make test
 - the status file, including mode 0600 and symlinks refused;
 - signal forwarding to the whole process group;
 - the check-in with appleeventsd, and appleeventsd unregistering the app's pid once it exits (read from appleeventsd's log; needs the GUI login session `make test` normally runs in);
-- the shim's option handling.
+- the shim's option handling;
+- the shim's cleanup of an instance that never starts, against a stand-in for `open` and the app (`CHAPERONE_OPEN`, `CHAPERONE_START_LIMIT`): it is killed when `--wait` gives up or the shim is stopped, while instances of other runs, and one that has started, are left alone.
 
 They also check that the real build is signed with the Hardened Runtime and has no trace of the test hook. The responsible process and the skipped scan can only be seen in a real launch: check those by hand, as described in [How to verify](#how-to-verify).
 

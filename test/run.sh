@@ -317,6 +317,125 @@ fi
 ln -s "$work/target" "$work/shim-status-link"
 expect_shim "shim: a symlinked --status is a usage error" 2 --status "$work/shim-status-link" -- "$allowed/ok.sh"
 
+# --- The shim: an instance that never starts ---------------------------------
+
+# A stand-in for `open` and for the app, so nothing goes through
+# LaunchServices. The fake open starts the fake app with the arguments after
+# --args. The fake app appends its pid to $FAKE_PIDFILE, then, with
+# FAKE_MODE=frozen, stops itself the way an instance LaunchServices never
+# resumes sits stopped; with FAKE_MODE=started, it writes app=<pid> to the
+# status file, as the real app does first, and stays up a few seconds.
+fake_app="$work/fake/Chaperone.app"
+mkdir -p "$fake_app/Contents/MacOS"
+script "$work/fake/open" \
+    'while [ $# -gt 0 ]; do' \
+    '  case "$1" in -a) app="$2"; shift ;; --args) shift; break ;; esac' \
+    '  shift' \
+    'done' \
+    '"$app/Contents/MacOS/chaperone-app" "$@" </dev/null >/dev/null 2>&1 &'
+script "$fake_app/Contents/MacOS/chaperone-app" \
+    'echo $$ >> "$FAKE_PIDFILE"' \
+    'case "$FAKE_MODE" in' \
+    '  frozen) kill -STOP $$ ;;' \
+    '  started)' \
+    '    while [ "$1" != --status ]; do shift; done' \
+    '    echo "app=$$" >> "$2"' \
+    '    sleep 5 ;;' \
+    'esac'
+export FAKE_PIDFILE="$work/fake/pids"
+
+# Runs the shim against the fake app and open: fake_shim MODE SHIM-ARGS...
+# (In the background, the shim is started directly instead, so that $! is
+# the shim's pid and not a subshell's.)
+fake_shim() {
+    FAKE_MODE="$1" CHAPERONE_APP="$fake_app" CHAPERONE_OPEN="$work/fake/open" "$shim" "${@:2}"
+}
+
+# Waits up to 5 s for the fake app to write its pid, and prints it.
+fake_pid() {
+    for _ in $(seq 1 50); do
+        [ -s "$FAKE_PIDFILE" ] && break
+        sleep 0.1
+    done
+    tail -n 1 "$FAKE_PIDFILE" 2>/dev/null
+}
+
+# alive PID: the process exists and is not a zombie.
+alive() { ps -o stat= -p "$1" 2>/dev/null | grep -qv Z; }
+
+# Decoys that must survive: a frozen instance of another run (another status
+# file), and one with this run's very arguments that is older than this
+# call's launch.
+fstatus="$work/fake/status"
+flog="$work/fake/log"
+rm -f "$FAKE_PIDFILE"
+FAKE_MODE=frozen "$fake_app/Contents/MacOS/chaperone-app" \
+    --cwd "$work" --log "$flog" --status "$work/fake/other-status" -- "$allowed/ok.sh" &
+other="$(fake_pid)"
+rm -f "$FAKE_PIDFILE"
+FAKE_MODE=frozen "$fake_app/Contents/MacOS/chaperone-app" \
+    --cwd "$work" --log "$flog" --status "$fstatus" -- "$allowed/ok.sh" &
+older="$(fake_pid)"
+sleep 3
+
+rm -f "$FAKE_PIDFILE"
+err="$(CHAPERONE_START_LIMIT=1 fake_shim frozen --wait --cwd "$work" --log "$flog" --status "$fstatus" \
+    -- "$allowed/ok.sh" 2>&1 >/dev/null)"
+code=$?
+frozen="$(fake_pid)"
+if [ "$code" = 125 ] && [ -n "$frozen" ] && ! alive "$frozen"; then
+    ok "shim: --wait kills the instance that never started, then exits 125"
+else
+    not_ok "shim: --wait kills the instance that never started, then exits 125" "exit $code, pid $frozen, stderr: $err"
+fi
+if echo "$err" | grep -q "killed the instance that never started (pid $frozen)"; then
+    ok "shim: it says which instance it killed"
+else
+    not_ok "shim: it says which instance it killed" "stderr: $err"
+fi
+if alive "$other" && alive "$older"; then
+    ok "shim: instances of other runs, and older ones with the same arguments, are left alone"
+else
+    not_ok "shim: instances of other runs, and older ones with the same arguments, are left alone" \
+        "other $other alive: $(alive "$other" && echo yes || echo no), older $older alive: $(alive "$older" && echo yes || echo no)"
+fi
+kill -KILL "$other" "$older" 2>/dev/null
+wait "$other" "$older" 2>/dev/null
+
+# A caller that stops the shim (SIGTERM) before the app starts gets the same
+# cleanup; once the app has started, stopping the shim leaves the run alone.
+rm -f "$FAKE_PIDFILE"
+FAKE_MODE=frozen CHAPERONE_APP="$fake_app" CHAPERONE_OPEN="$work/fake/open" \
+    "$shim" --wait --cwd "$work" --log "$flog" --status "$fstatus" -- "$allowed/ok.sh" >/dev/null 2>&1 &
+shim_pid=$!
+frozen="$(fake_pid)"
+sleep 1
+kill -TERM "$shim_pid"
+wait "$shim_pid"
+code=$?
+if [ "$code" = 143 ] && [ -n "$frozen" ] && ! alive "$frozen"; then
+    ok "shim: SIGTERM to a waiting shim kills the instance that never started"
+else
+    not_ok "shim: SIGTERM to a waiting shim kills the instance that never started" "exit $code, pid $frozen"
+    [ -n "$frozen" ] && kill -KILL "$frozen" 2>/dev/null
+fi
+
+rm -f "$FAKE_PIDFILE"
+FAKE_MODE=started CHAPERONE_APP="$fake_app" CHAPERONE_OPEN="$work/fake/open" \
+    "$shim" --wait --cwd "$work" --log "$flog" --status "$fstatus" -- "$allowed/ok.sh" >/dev/null 2>&1 &
+shim_pid=$!
+started_pid="$(fake_pid)"
+for _ in $(seq 1 50); do grep -q '^app=' "$fstatus" 2>/dev/null && break; sleep 0.1; done
+kill -TERM "$shim_pid"
+wait "$shim_pid"
+code=$?
+if [ "$code" = 143 ] && [ -n "$started_pid" ] && alive "$started_pid"; then
+    ok "shim: SIGTERM to a waiting shim leaves an instance that has started running"
+else
+    not_ok "shim: SIGTERM to a waiting shim leaves an instance that has started running" "exit $code, pid $started_pid"
+fi
+[ -n "$started_pid" ] && kill -KILL "$started_pid" 2>/dev/null
+
 # --- Summary -----------------------------------------------------------------
 
 echo

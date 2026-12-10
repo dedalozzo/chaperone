@@ -20,6 +20,8 @@
 #      and runs it (the app does the allowlist check, not the shim);
 #   4. prints log=<path> and status=<path>, and returns at once, or with
 #      --wait, polls the status file until the run ends and exits with its code.
+#      If the app never starts, --wait kills the instance it launched before
+#      reporting the failure (see kill_unstarted).
 #
 # Exit codes: the script's own code with --wait; 128+N when signal N ended it;
 # 126 when Chaperone refused the script; 125 when Chaperone failed (open
@@ -28,7 +30,9 @@
 #
 # Environment: CHAPERONE_APP overrides the app's path. Only the installed app
 # should be used for real runs, since that is the one listed in Developer
-# Tools.
+# Tools. CHAPERONE_OPEN (a stand-in for /usr/bin/open) and
+# CHAPERONE_START_LIMIT (seconds --wait waits for the app to start, default
+# 300) exist for the tests.
 #
 # Written for /bin/bash 3.2 (macOS's): no associative arrays, and empty arrays
 # are expanded with ${a[@]+"${a[@]}"} so `set -u` does not trip on them.
@@ -171,11 +175,19 @@ fi
 echo "log=$log"
 echo "status=$status"
 
+# The app's options, exactly as they will show in its process arguments:
+# --wait uses this to find the instance this call started (see
+# kill_unstarted).
+app_args=(--cwd "$cwd" --log "$log" --status "$status" -- "$script")
+
 # -n: a new instance every time, so runs can overlap.
 # -g: start in the background; the app is LSBackgroundOnly anyway.
 # Everything after --args reaches the app's argv unchanged.
-${launcher[@]+"${launcher[@]}"} /usr/bin/open -n -g -a "$app" ${env_args[@]+"${env_args[@]}"} \
-    --args --cwd "$cwd" --log "$log" --status "$status" -- "$script" "$@" \
+# CHAPERONE_OPEN replaces /usr/bin/open for the tests (test/run.sh), which
+# must not launch anything through LaunchServices.
+launched="$(date +%s)"
+${launcher[@]+"${launcher[@]}"} "${CHAPERONE_OPEN:-/usr/bin/open}" -n -g -a "$app" ${env_args[@]+"${env_args[@]}"} \
+    --args "${app_args[@]}" "$@" \
     || { echo "chaperone: open failed" >&2; exit 125; }
 
 # Without --wait the run is the app's from here on: it does not depend on
@@ -201,21 +213,79 @@ finish_if_done() {
     esac
 }
 
+# Prints the seconds in a ps etime value: [[dd-]hh:]mm:ss.
+seconds() {
+    local e="$1" d=0 h=0 m s
+    case "$e" in *-*) d="${e%%-*}"; e="${e#*-}" ;; esac
+    case "$e" in
+        *:*:*) h="${e%%:*}"; e="${e#*:}" ;;
+    esac
+    m="${e%%:*}"
+    s="${e#*:}"
+    echo $(( 10#$d * 86400 + 10#$h * 3600 + 10#$m * 60 + 10#$s ))
+}
+
+# Kills the instance this call launched if it never started, and prints its
+# pid on stderr. An instance that never starts sits stopped at launch, before
+# any of Chaperone's code runs, and stays that way for good (see "A run never
+# starts" in README.md), so --wait cleans it up when it gives up on it.
+#
+# The instance is told apart from every other process by its arguments
+# (the --cwd, --log, --status and script this call passed, which include the
+# status file the shim has just emptied) and by its age (launched no earlier
+# than this call's open). Each one found is stopped, and killed only if the
+# status file is still empty: the app writes app= before anything else, and
+# once stopped it cannot write it, so an instance that has started is never
+# killed (it is let go again instead).
+kill_unstarted() {
+    local needle=" ${app_args[*]}" now pid etime args killed=""
+    now="$(date +%s)"
+    while read -r pid etime args; do
+        case "$args" in
+            */Contents/MacOS/*"$needle"|*/Contents/MacOS/*"$needle "*) ;;
+            *) continue ;;
+        esac
+        [ "$(seconds "$etime")" -le $(( now - launched + 1 )) ] || continue
+        [ ! -s "$status" ] || return 0
+        kill -STOP "$pid" 2>/dev/null || continue
+        if [ -s "$status" ]; then
+            kill -CONT "$pid" 2>/dev/null
+            return 0
+        fi
+        kill -KILL "$pid" 2>/dev/null && killed="$killed $pid"
+    done < <(ps -axww -o pid=,etime=,args= 2>/dev/null)
+    [ -z "$killed" ] || echo "chaperone: killed the instance that never started (pid${killed})" >&2
+}
+
+# A caller that gives up first (a timeout that sends SIGTERM, SIGINT or
+# SIGHUP to the shim) gets the same cleanup, as long as the app has not
+# started. Once it has, stopping the shim leaves the run alone, as before.
+app_pid=""
+on_stop() {
+    [ -n "$app_pid" ] || kill_unstarted
+    exit $((128 + $1))
+}
+trap 'on_stop 1' HUP
+trap 'on_stop 2' INT
+trap 'on_stop 15' TERM
+
 # Two ways a run can end without a result line, both reported as 125:
 # - the app never writes app=<pid> (it never started). The limit is generous
-#   because a freshly built app's own first launch is scanned (40-50 s);
+#   because a freshly built app's own first launch is scanned (40-50 s). The
+#   instance that never started is then killed (see kill_unstarted);
 # - the app=<pid> process is gone but no result was written (it crashed or
 #   was killed with SIGKILL). The result is re-read once before giving up,
 #   since the app writes it just before quitting.
-start_limit=300
+# CHAPERONE_START_LIMIT shortens the first limit for the tests.
+start_limit="${CHAPERONE_START_LIMIT:-300}"
 started="$(date +%s)"
-app_pid=""
 while :; do
     finish_if_done
     if [ -z "$app_pid" ]; then
         app_pid="$(sed -n 's/^app=\([0-9][0-9]*\)$/\1/p' "$status" | head -n 1)"
         if [ -z "$app_pid" ] && [ $(( $(date +%s) - started )) -gt "$start_limit" ]; then
             echo "chaperone: Chaperone did not start within $start_limit s" >&2
+            kill_unstarted
             exit 125
         fi
     elif ! kill -0 "$app_pid" 2>/dev/null; then
