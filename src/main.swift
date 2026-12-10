@@ -30,6 +30,25 @@
 // or a prompt. It uses no AppKit at all: it is a plain command-line program
 // inside an app bundle, because the Developer Tools picker accepts only apps.
 //
+// # Checking in with appleeventsd
+//
+// For each launch, LaunchServices hints appleeventsd about the new instance
+// (its ASN and pid). appleeventsd drops that record only when the app's own
+// connection to it closes, and an app opens that connection only when it
+// checks in for Apple events. A program that never checks in leaves the
+// record behind when it quits, and appleeventsd will not replace a record for
+// the same pid. When another app later gets that pid, its first Apple event
+// (open this file, open this URL) goes to the dead Chaperone and is lost:
+// TextEdit, say, shows its Open panel instead of the file. A Chaperone that
+// runs thousands of times poisons thousands of pids this way.
+//
+// So `checkIn` calls AEGetRegisteredMachPort, which checks in with
+// appleeventsd. The connection closes when Chaperone exits, and appleeventsd
+// then unregisters its pid. (Creating an NSApplication and calling
+// finishLaunching does not do this: appleeventsd never hears from such an
+// app until it handles events.) Chaperone never reads the port: Apple events
+// sent to it go unanswered, as before.
+//
 // # The status file
 //
 // Each event is one `key=value` line, written and fsync'ed as it happens:
@@ -49,10 +68,10 @@
 //
 // # Lifecycle
 //
-// parse arguments → open the status file → check the allowlist and the
-// script → chdir → open the log → spawn the script → wait for it → write its
-// result → quit. There is no run loop: the app lives exactly as long as the
-// script.
+// check in → parse arguments → open the status file → check the allowlist
+// and the script → chdir → open the log → spawn the script → wait for it →
+// write its result → quit. There is no run loop: the app lives exactly as
+// long as the script.
 //
 // # What the checks defend against
 //
@@ -62,6 +81,7 @@
 // not defend against code already running as you, which can edit the
 // allowlist itself. README.md ("Security model") has the full threat model.
 
+import CoreServices
 import Darwin
 import Foundation
 import os
@@ -484,9 +504,27 @@ func blockStopSignals(_ block: Bool) {
     sigprocmask(block ? SIG_BLOCK : SIG_UNBLOCK, &set, nil)
 }
 
+// MARK: - Checking in
+
+/// Checks in with appleeventsd (see "Checking in with appleeventsd" in the
+/// header), so the record it keeps for this instance goes away when it exits
+/// instead of poisoning its pid.
+///
+/// The Apple Event Manager may start threads of its own. The stop signals
+/// are blocked while it does, so any such thread inherits the block and
+/// never takes a stop signal: one taken there while `main` blocks them
+/// across the spawn would run the handler before `childGroup` is set, and be
+/// lost. Only the main thread receives them, as before.
+func checkIn() {
+    blockStopSignals(true)
+    _ = AEGetRegisteredMachPort()
+    blockStopSignals(false)
+}
+
 // MARK: - Main
 
 func main() -> Never {
+    checkIn()
     let options = parse(Array(CommandLine.arguments.dropFirst()))
 
     // The status file comes first, so every later refusal is reported there.

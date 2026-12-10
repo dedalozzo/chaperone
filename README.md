@@ -184,6 +184,8 @@ Listing an app under Developer Tools tells macOS not to malware-scan what that a
 
 **Every launch is scanned again after an upgrade.** The new build has a new code hash: remove Chaperone from Developer Tools and add it again.
 
+**Apps show their Open panel instead of the file or URL you opened (Chaperone 1.0.1 and earlier).** Those versions never checked in as an app, so appleeventsd kept a record for every run after it quit, and would not replace it. When another app later got the same pid, its first Apple event (open this file, open this URL) went to the dead Chaperone and was lost. Chaperone now checks in with appleeventsd at startup (it still uses no AppKit and has no window, Dock icon or event loop), so appleeventsd drops its record when it exits. Records left by an older version stay until appleeventsd restarts: log out and back in, or restart the Mac.
+
 **The reason for any refusal** is in the status file (`refused=` line) and in the unified log:
 
 ```sh
@@ -268,6 +270,7 @@ make test
 - arguments, stdin, the working directory and the log;
 - the status file, including mode 0600 and symlinks refused;
 - signal forwarding to the whole process group;
+- the check-in with appleeventsd, and appleeventsd unregistering the app's pid once it exits (read from appleeventsd's log; needs the GUI login session `make test` normally runs in);
 - the shim's option handling.
 
 They also check that the real build is signed with the Hardened Runtime and has no trace of the test hook. The responsible process and the skipped scan can only be seen in a real launch: check those by hand, as described in [How to verify](#how-to-verify).

@@ -252,6 +252,36 @@ else
     [ -n "$child" ] && kill "$child" 2>/dev/null
 fi
 
+# --- Checking in -------------------------------------------------------------
+
+# The app checks in with appleeventsd, and appleeventsd unregisters its pid
+# once it exits. Without that, the record LaunchServices hints for each
+# launch outlives the app and poisons its pid for Apple events (see
+# "Checking in with appleeventsd" in src/main.swift). Checked in
+# appleeventsd's own log, not by sending an Apple event: one sent to a live
+# Chaperone could make macOS ask for Automation consent. Needs the GUI login
+# session `make test` normally runs in.
+rm -f "$st" "$log"
+"$app" --status "$st" --log "$log" -- "$allowed/ok.sh"
+app_pid="$(sed -n 's/^app=//p' "$st")"
+ae=""
+for _ in 1 2 3 4 5; do
+    sleep 1
+    ae="$(/usr/bin/log show --last 1m --info --style compact \
+        --predicate "process == \"appleeventsd\" AND eventMessage CONTAINS \"peer-pid=$app_pid\"" 2>/dev/null)"
+    echo "$ae" | grep -q 'unregistering' && break
+done
+if echo "$ae" | grep -q 'command=kAECheckinApp'; then
+    ok "the app checks in with appleeventsd"
+else
+    not_ok "the app checks in with appleeventsd" "no kAECheckinApp from pid $app_pid in appleeventsd's log"
+fi
+if echo "$ae" | grep -q 'so unregistering any application with that pid'; then
+    ok "appleeventsd unregisters its pid once it exits"
+else
+    not_ok "appleeventsd unregisters its pid once it exits" "no unregistering line for pid $app_pid"
+fi
+
 # --- The release build -------------------------------------------------------
 
 if codesign -dv "$release" 2>&1 | grep -q 'flags=.*runtime'; then
