@@ -3,7 +3,7 @@
 PortSystem          1.0
 PortGroup           github 1.0
 
-github.setup        dedalozzo chaperone 1.0.4 v
+github.setup        dedalozzo chaperone 1.0.5 v
 github.tarball_from archive
 revision            0
 
@@ -22,9 +22,9 @@ long_description    Chaperone is a tiny background-only macOS app that runs \
                     from the XProtect first-launch scan. It runs only scripts \
                     under prefixes you allowlist in ~/.config/chaperone/allow.
 
-checksums           rmd160  0484003df766fb7b1db26f772e678c6e1449b763 \
-                    sha256  c13a3c2aaeb23b2926b4afba84e30ad0863c60e82ddaa6741314a900a7d1b8e4 \
-                    size    5330454
+checksums           rmd160  0bb10cd9d3b97df68f42c05513026205d08c4d56 \
+                    sha256  0f439e666f1711a3c61095a60f80f9f7892240b6c7a3a30c389a2818995dbd9b \
+                    size    5335235
 
 use_configure       no
 
