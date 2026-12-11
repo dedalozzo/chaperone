@@ -22,11 +22,13 @@
 #      --wait, polls the status file until the run ends and exits with its code.
 #      If `open` fails, or with --wait the app never starts or the shim is
 #      stopped or killed before it does, the instance it launched is killed
-#      (see kill_unstarted and start_watchdog).
+#      (see kill_unstarted and start_watchdog). A launch that failed is
+#      tried once more if the script certainly never ran (see retry_or_quit).
 #
 # Exit codes: the script's own code with --wait; 128+N when signal N ended it;
 # 126 when Chaperone refused the script; 125 when Chaperone failed (open
-# failed, the app never started, or it quit without a result); 2 for a usage
+# failed or the app never started, also when launched again, or it quit
+# without a result); 2 for a usage
 # error; 0 without --wait once the run has been handed to the app.
 #
 # Environment: CHAPERONE_APP overrides the app's path. Only the installed app
@@ -179,11 +181,8 @@ fi
 echo "log=$log"
 echo "status=$status"
 
-# A name for this run, unique to this call. The app ignores it; it shows in
-# the instance's process arguments, so the shim can tell the instance it
-# launched from every other one, even one that was given the same options.
-run_id="$$-$(date +%s)-$RANDOM$RANDOM"
-app_args=(--run "$run_id" --cwd "$cwd" --log "$log" --status "$status" -- "$script")
+# The app's options after --run (see launch), then the script and its arguments.
+app_args=(--cwd "$cwd" --log "$log" --status "$status" -- "$script" "$@")
 
 # The status file, held open for reading. If its path is deleted (a caller
 # that cleans up its temporary folder), /dev/fd/9 still shows whether the app
@@ -193,7 +192,7 @@ exec 9<"$status" || die "cannot read the status file $status"
 # Whether the app has started: it writes app= before anything else.
 has_started() { [ -s "$status" ] || [ -s /dev/fd/9 ]; }
 
-# Prints the pid of the instance this call launched, if it is running. Fails
+# Prints the pid of the instance the last launch made, if it is running. Fails
 # if the processes cannot be listed. pgrep, not ps: /bin/ps is setuid root,
 # and a sandbox (sandbox-exec, which MacPorts runs its builds and tests
 # under, as some agent tools run their commands) refuses to run it, while
@@ -204,7 +203,7 @@ instances() {
     [ $? -le 1 ]
 }
 
-# Kills the instance this call launched if it never started, and prints its
+# Kills the instance the last launch made if it never started, and prints its
 # pid on stderr. An instance that never starts sits stopped at launch, before
 # any of Chaperone's code runs, and stays that way for good (see "A run never
 # starts" in README.md).
@@ -219,14 +218,27 @@ instances() {
 # than one where `open` has failed or was interrupted: LaunchServices may
 # still be starting the instance.
 #
-# The stop signals are ignored meanwhile: one that ran on_stop between the
-# STOP and the CONT would leave a started instance stopped.
+# The stop signals are only noted meanwhile, in stop_signal: one that ran
+# on_stop between the STOP and the CONT would leave a started instance
+# stopped. Call after_kill next, which acts on a noted signal.
+#
+# Sets never_ran=1 if the instance was found, killed and seen to be gone, and
+# the status file was still empty after that. Then, and only then, it is
+# certain that the script did not run and never will.
+never_ran=0
+stop_signal=""
 kill_unstarted() {
-    local tries="$1" found pid
-    trap '' HUP INT TERM
+    local tries="$1" found pid left sure=1
+    never_ran=0
+    trap ': "${stop_signal:=1}"' HUP
+    trap ': "${stop_signal:=2}"' INT
+    trap ': "${stop_signal:=15}"' TERM
     while :; do
         has_started && return 0
-        if ! found="$(instances)"; then
+        # (Ignored in the subshell, so a signal to the whole process group
+        # does not end pgrep; tried twice, in case one got in before that.)
+        if ! found="$(trap '' HUP INT TERM; instances)" \
+            && ! found="$(trap '' HUP INT TERM; instances)"; then
             echo "chaperone: cannot list processes, so an instance that never started may be left" \
                  "(find it with: ps -axo pid,stat,args | grep '[C]haperone.app/Contents/MacOS')" >&2
             return 0
@@ -236,14 +248,30 @@ kill_unstarted() {
         sleep 0.1
     done
     for pid in $found; do
-        kill -STOP "$pid" 2>/dev/null || continue
+        kill -STOP "$pid" 2>/dev/null || { sure=0; continue; }
         if has_started; then
             kill -CONT "$pid" 2>/dev/null
             return 0
         fi
-        kill -KILL "$pid" 2>/dev/null \
-            && echo "chaperone: killed the instance that never started (pid $pid)" >&2
+        kill -KILL "$pid" 2>/dev/null || { sure=0; continue; }
+        echo "chaperone: killed the instance that never started (pid $pid)" >&2
+        # Wait for it to be gone (up to 2 s; normally at once).
+        left=20
+        while kill -0 "$pid" 2>/dev/null; do
+            left=$((left - 1))
+            if [ "$left" -le 0 ]; then sure=0; break; fi
+            sleep 0.1
+        done
     done
+    if [ -n "$found" ] && [ "$sure" = 1 ] && ! has_started; then never_ran=1; fi
+}
+
+# Puts the signal handlers back after kill_unstarted, and stops the shim if a
+# signal arrived meanwhile, so that it does not launch anything after being
+# told to stop.
+after_kill() {
+    if [ "$wait_for_end" = 1 ]; then set_traps; else trap - HUP INT TERM; fi
+    [ -z "$stop_signal" ] || exit $((128 + stop_signal))
 }
 
 # A caller that gives up first (a timeout that sends SIGTERM, SIGINT or
@@ -274,7 +302,7 @@ set_traps() {
 # The shim closes the pipe once the app has started, and the watchdog then
 # sees that it has, and quits: none is left during a run.
 start_watchdog() {
-    exec 8> >(
+    hold_pipe >(
         set -m
         (
             trap '' HUP
@@ -285,31 +313,81 @@ start_watchdog() {
     )
 }
 
-if [ "$wait_for_end" = 1 ]; then
-    set_traps
-    start_watchdog
-fi
+# Opens the pipe $1 (a >(...), which is /dev/fd/63 or so) as descriptor 8,
+# and closes bash's own descriptor for it. Inside a function, bash 3.2 keeps
+# that one open until every function has returned, so a second copy would
+# keep the pipe open after 8 is closed, and be inherited.
+hold_pipe() {
+    exec 8>"$1"
+    case "$1" in
+        /dev/fd/8) ;;
+        /dev/fd/[0-9]*) eval "exec ${1#/dev/fd/}>&-" ;;
+    esac
+}
 
+# Launches an instance, and returns what `open` does.
+#
+# run_id is a name for this launch, unique to it. The app ignores it; it
+# shows in the instance's process arguments, so the shim can tell the
+# instance it launched from every other one, even one that was given the same
+# options. A retry gets a new one, and a new watchdog that knows it: closing
+# descriptor 8 first dismisses the old one, which finds nothing to kill.
+#
 # -n: a new instance every time, so runs can overlap.
 # -g: start in the background; the app is LSBackgroundOnly anyway.
 # Everything after --args reaches the app's argv unchanged.
 # CHAPERONE_OPEN replaces /usr/bin/open for the tests (test/run.sh), which
 # must not launch anything through LaunchServices.
+launch() {
+    run_id="$$-$(date +%s)-$RANDOM$RANDOM"
+    tries=20
+    if [ "$wait_for_end" = 1 ]; then
+        set_traps
+        exec 8>&-
+        start_watchdog
+    fi
+    ${launcher[@]+"${launcher[@]}"} "${CHAPERONE_OPEN:-/usr/bin/open}" -n -g -a "$app" ${env_args[@]+"${env_args[@]}"} \
+        --args --run "$run_id" "${app_args[@]}" || return
+    tries=1
+}
+
+# After a failed launch: returns, once per call of the shim, if launching
+# again is safe; otherwise quits with 125. It is safe only when kill_unstarted
+# has made sure that the script never ran (never_ran): a script must never
+# run twice. Once is enough: the known cause is the pid the instance got, and
+# the next one almost always gets a good pid. If that fails too, something
+# else is wrong, and more retries would only hide it.
+retried=0
+retry_or_quit() {
+    if [ "$retried" = 1 ]; then
+        echo "chaperone: the second launch failed too; giving up" >&2
+        exit 125
+    fi
+    [ "$never_ran" = 1 ] || exit 125
+    retried=1
+    echo "chaperone: the script has not run; launching once more" >&2
+}
+
+# Launches the app, twice if needed.
 #
 # When open fails, it may have launched an instance all the same: on error
 # -600 (see "A run never starts" in README.md) it leaves one that never
 # starts. That one is killed. In the unlikely case that it did start, the run
 # is on, and goes on as if open had succeeded.
-if ${launcher[@]+"${launcher[@]}"} "${CHAPERONE_OPEN:-/usr/bin/open}" -n -g -a "$app" ${env_args[@]+"${env_args[@]}"} \
-    --args "${app_args[@]}" "$@"; then
-    tries=1
-else
-    echo "chaperone: open failed" >&2
-    kill_unstarted 20
-    has_started || exit 125
-    echo "chaperone: but Chaperone has started, so the run goes on" >&2
-    [ "$wait_for_end" = 0 ] || set_traps
-fi
+start_run() {
+    until launch; do
+        echo "chaperone: open failed" >&2
+        kill_unstarted 20
+        after_kill
+        if has_started; then
+            echo "chaperone: but Chaperone has started, so the run goes on" >&2
+            break
+        fi
+        retry_or_quit
+    done
+}
+
+start_run
 
 # Without --wait the run is the app's from here on: it does not depend on
 # this shell, and killing this shell never stops it.
@@ -337,7 +415,8 @@ finish_if_done() {
 # Two ways a run can end without a result line, both reported as 125:
 # - the app never writes app=<pid> (it never started). The limit is generous
 #   because a freshly built app's own first launch is scanned (40-50 s). The
-#   instance that never started is then killed (see kill_unstarted);
+#   instance that never started is then killed (see kill_unstarted) and the
+#   launch tried once more, with the same limit;
 # - the app=<pid> process is gone but no result was written (it crashed or
 #   was killed with SIGKILL). The result is re-read once before giving up,
 #   since the app writes it just before quitting.
@@ -351,7 +430,10 @@ while :; do
         if [ -z "$app_pid" ] && [ $(( $(date +%s) - started )) -gt "$start_limit" ]; then
             echo "chaperone: Chaperone did not start within $start_limit s" >&2
             kill_unstarted 1
-            exit 125
+            after_kill
+            retry_or_quit
+            start_run
+            started="$(date +%s)"
         fi
         [ -z "$app_pid" ] || exec 8>&-  # started: dismiss the watchdog
     elif ! kill -0 "$app_pid" 2>/dev/null; then

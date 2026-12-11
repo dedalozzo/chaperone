@@ -355,12 +355,22 @@ expect_shim "shim: a symlinked --status is a usage error" 2 --status "$work/shim
 # -600 while leaving the instance frozen; FAKE_OPEN_DELAY makes it take that
 # many seconds to return. Like a real instance, the fake app is in a process
 # group of its own (set -m), so killing the shim's does not kill it, and it
-# inherits none of the shim's descriptors (8 is its watchdog's pipe). The fake app appends its pid to $FAKE_PIDFILE, then, with
-# FAKE_MODE=frozen, stops itself the way an instance LaunchServices never
-# resumes sits stopped (for good: if it is stopped when the fake open is
-# killed, the kernel sends it SIGHUP and SIGCONT, which launchd's children
-# never get); with FAKE_MODE=started, it writes app=<pid> to the
-# status file, as the real app does first, and stays up a while (after FAKE_START_DELAY seconds).
+# inherits none of the shim's descriptors (8 is its watchdog's pipe).
+#
+# The fake app appends its pid to $FAKE_PIDFILE and its run id to
+# $FAKE_PIDFILE.runs (the fake open waits for that), then does what FAKE_MODE
+# says:
+#   frozen   stops itself the way an instance LaunchServices never resumes
+#            sits stopped (for good: if it is stopped when the fake open is
+#            killed, the kernel sends it SIGHUP and SIGCONT, which launchd's
+#            children never get);
+#   started  writes app=<pid> to the status file, as the real app does first
+#            (after FAKE_START_DELAY seconds), and stays up a while;
+#   done     writes app=<pid>, then exit=7, like a script that ran;
+#   crash    writes app=<pid> and quits, with no result;
+#   quit     quits at once, having written nothing.
+# FAKE_MODE2, FAKE_OPEN_FAIL2 and FAKE_OPEN_DELAY2 replace the first ones from
+# the second launch on.
 fake_app="$work/fake/Chaperone.app"
 mkdir -p "$fake_app/Contents/MacOS"
 script "$work/fake/open" \
@@ -368,20 +378,32 @@ script "$work/fake/open" \
     '  case "$1" in -a) app="$2"; shift ;; --args) shift; break ;; esac' \
     '  shift' \
     'done' \
+    'lines() { wc -l 2>/dev/null < "$FAKE_PIDFILE.runs" || echo 0; }' \
+    'before=$(lines)' \
+    'if [ "$before" -gt 0 ]; then' \
+    '  export FAKE_MODE="${FAKE_MODE2:-$FAKE_MODE}"' \
+    '  FAKE_OPEN_FAIL="${FAKE_OPEN_FAIL2:-${FAKE_OPEN_FAIL:-0}}"' \
+    '  FAKE_OPEN_DELAY="${FAKE_OPEN_DELAY2:-${FAKE_OPEN_DELAY:-0}}"' \
+    'fi' \
     'set -m' \
     '"$app/Contents/MacOS/chaperone-app" "$@" </dev/null >/dev/null 2>&1 8>&- 9<&- &' \
     'set +m' \
+    'n=0; while [ "$(lines)" -le "$before" ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done' \
     'sleep "${FAKE_OPEN_DELAY:-0}"' \
     'exit "${FAKE_OPEN_FAIL:-0}"'
 script "$fake_app/Contents/MacOS/chaperone-app" \
     'echo $$ >> "$FAKE_PIDFILE"' \
+    'echo "$2" >> "$FAKE_PIDFILE.runs"' \
+    'id=$$' \
+    'report() {' \
+    '  while [ "$1" != --status ]; do shift; done' \
+    '  echo "app=$id" >> "$2"' \
+    '  [ "$FAKE_MODE" != done ] || echo "exit=7" >> "$2"' \
+    '}' \
     'case "$FAKE_MODE" in' \
     '  frozen) trap "" HUP; while :; do kill -STOP $$; done ;;' \
-    '  started)' \
-    '    sleep "${FAKE_START_DELAY:-0}"' \
-    '    while [ "$1" != --status ]; do shift; done' \
-    '    echo "app=$$" >> "$2"' \
-    '    sleep 10 ;;' \
+    '  started) sleep "${FAKE_START_DELAY:-0}"; report "$@"; sleep 10 ;;' \
+    '  done|crash) report "$@" ;;' \
     'esac'
 export FAKE_PIDFILE="$work/fake/pids"
 
@@ -391,6 +413,9 @@ export FAKE_PIDFILE="$work/fake/pids"
 fake_shim() {
     FAKE_MODE="$1" CHAPERONE_APP="$fake_app" CHAPERONE_OPEN="$work/fake/open" "$shim" "${@:2}"
 }
+
+# Forgets the fake instances launched so far.
+new_fakes() { rm -f "$FAKE_PIDFILE" "$FAKE_PIDFILE.runs"; }
 
 # Waits up to 5 s for the fake app to write its pid, and prints it.
 fake_pid() {
@@ -426,14 +451,14 @@ st="$work/fake/status"
 fstatus="$st"
 flog="$work/fake/log"
 start_decoy() {
-    rm -f "$FAKE_PIDFILE"
+    new_fakes
     ( FAKE_MODE=frozen "$fake_app/Contents/MacOS/chaperone-app" "$@" </dev/null >/dev/null 2>&1 & )
     fake_pid
 }
 other="$(start_decoy --run 1-1-1 --cwd "$work" --log "$flog" --status "$work/fake/other-status" -- "$allowed/ok.sh")"
 older="$(start_decoy --run 1-1-2 --cwd "$work" --log "$flog" --status "$fstatus" -- "$allowed/ok.sh")"
 
-rm -f "$FAKE_PIDFILE"
+new_fakes
 err="$(CHAPERONE_START_LIMIT=1 fake_shim frozen --wait --cwd "$work" --log "$flog" --status "$fstatus" \
     -- "$allowed/ok.sh" 2>&1 >/dev/null)"
 code=$?
@@ -459,7 +484,7 @@ kill -KILL "$other" "$older" 2>/dev/null
 
 # A caller that stops the shim (SIGTERM) before the app starts gets the same
 # cleanup; once the app has started, stopping the shim leaves the run alone.
-rm -f "$FAKE_PIDFILE"
+new_fakes
 FAKE_MODE=frozen CHAPERONE_APP="$fake_app" CHAPERONE_OPEN="$work/fake/open" \
     "$shim" --wait --cwd "$work" --log "$flog" --status "$fstatus" -- "$allowed/ok.sh" >/dev/null 2>&1 &
 shim_pid=$!
@@ -475,7 +500,7 @@ else
     [ -n "$frozen" ] && kill -KILL "$frozen" 2>/dev/null
 fi
 
-rm -f "$FAKE_PIDFILE"
+new_fakes
 FAKE_MODE=started CHAPERONE_APP="$fake_app" CHAPERONE_OPEN="$work/fake/open" \
     "$shim" --wait --cwd "$work" --log "$flog" --status "$fstatus" -- "$allowed/ok.sh" >/dev/null 2>&1 &
 shim_pid=$!
@@ -497,7 +522,7 @@ fi
 bg_shim() {
     local mode="$1"
     shift
-    rm -f "$FAKE_PIDFILE" "$fstatus"
+    new_fakes; rm -f "$fstatus"
     set -m
     env FAKE_MODE="$mode" CHAPERONE_APP="$fake_app" CHAPERONE_OPEN="$work/fake/open" "$@" \
         "$shim" --wait --cwd "$work" --log "$flog" --status "$fstatus" -- "$allowed/ok.sh" >/dev/null 2>&1 &
@@ -521,22 +546,88 @@ expect_inst() {
 }
 
 # open fails but leaves a frozen instance behind (error -600). This is how
-# nearly all frozen instances come about.
-for wait_flag in --wait ""; do
-    rm -f "$FAKE_PIDFILE"
-    err="$(FAKE_OPEN_FAIL=1 fake_shim frozen $wait_flag --cwd "$work" --log "$flog" --status "$fstatus" \
-        -- "$allowed/ok.sh" 2>&1 >/dev/null)"
-    code=$?
-    frozen="$(fake_pid)"
-    desc="shim: an instance that a failed open leaves frozen is killed (${wait_flag:-no --wait})"
-    if [ "$code" = 125 ] && [ -n "$frozen" ] && gone "$frozen" \
-        && echo "$err" | grep -q 'open failed' && echo "$err" | grep -q "killed .* (pid $frozen)"; then
-        ok "$desc"
-    else
-        not_ok "$desc" "exit $code, pid $frozen, stderr: $err"
-        [ -n "$frozen" ] && kill -KILL "$frozen" 2>/dev/null
+# nearly all frozen instances come about. The shim kills it and launches once
+# more.
+#
+# try_shim DESC CODE LAUNCHES FATES PATTERN [VAR=VALUE...] -- SHIM-ARGS...:
+# the shim exits with CODE after LAUNCHES launches, each with a run id of its
+# own; its stderr matches PATTERN; and the instances meet their FATES, in
+# order ("gone alive"). Cleans the instances up.
+try_shim() {
+    local desc="$1" code="$2" launches="$3" fates="$4" pattern="$5" got err ids good=1 i=0 fate
+    local -a vars=()
+    shift 5
+    while [ "$1" != -- ]; do vars+=("$1"); shift; done
+    shift
+    new_fakes
+    err="$(env "${vars[@]}" CHAPERONE_APP="$fake_app" CHAPERONE_OPEN="$work/fake/open" \
+        "$shim" "$@" --cwd "$work" --log "$flog" --status "$fstatus" -- "$allowed/ok.sh" 2>&1 >/dev/null)"
+    got=$?
+    ids="$(sort -u "$FAKE_PIDFILE.runs" | wc -l | tr -d ' ')"
+    [ "$got" = "$code" ] && [ "$ids" = "$launches" ] \
+        && [ "$(wc -l < "$FAKE_PIDFILE" | tr -d ' ')" = "$launches" ] \
+        && echo "$err" | tr '\n' ' ' | grep -Eq -- "$pattern" || good=0
+    for fate in $fates; do
+        i=$((i + 1))
+        "$fate" "$(sed -n "${i}p" "$FAKE_PIDFILE")" || good=0
+    done
+    if [ "$good" = 1 ]; then ok "$desc"; else
+        not_ok "$desc" "exit $got, launches $(wc -l < "$FAKE_PIDFILE"), run ids $ids, stderr: $err"
     fi
+    kill -KILL $(cat "$FAKE_PIDFILE") 2>/dev/null
+}
+killed='killed the instance that never started'
+again='the script has not run; launching once more'
+for wait_flag in --wait ""; do
+    try_shim "shim: when open fails twice, both instances are killed (${wait_flag:-no --wait})" 125 2 "gone gone" \
+        "open failed .*$killed.*$again.*open failed .*$killed.*giving up" \
+        FAKE_MODE=frozen FAKE_OPEN_FAIL=1 -- $wait_flag
 done
+try_shim "shim: when open fails, the retry's result counts (--wait)" 7 2 "gone" "open failed .*$killed.*$again" \
+    FAKE_MODE=frozen FAKE_OPEN_FAIL=1 FAKE_MODE2=done FAKE_OPEN_FAIL2=0 -- --wait
+try_shim "shim: when open fails, the retry's instance is left running (no --wait)" 0 2 "gone alive" "open failed .*$killed.*$again" \
+    FAKE_MODE=frozen FAKE_OPEN_FAIL=1 FAKE_MODE2=started FAKE_OPEN_FAIL2=0 --
+try_shim "shim: --wait launches again when the instance never starts" 7 2 "gone" "did not start within 1 s.*$killed.*$again" \
+    CHAPERONE_START_LIMIT=1 FAKE_MODE=frozen FAKE_MODE2=done -- --wait
+try_shim "shim: --wait never retries twice, however the launches fail" 125 2 "gone gone" \
+    "open failed .*$again.*did not start within 1 s.*giving up" \
+    CHAPERONE_START_LIMIT=1 FAKE_MODE=frozen FAKE_OPEN_FAIL=1 FAKE_OPEN_FAIL2=0 -- --wait
+try_shim "shim: no retry when open fails but the app has started" 7 1 "" "so the run goes on" \
+    FAKE_MODE=done FAKE_OPEN_FAIL=1 -- --wait
+try_shim "shim: no retry when the app started and then quit" 125 1 "gone" "quit without writing" \
+    FAKE_MODE=crash -- --wait
+try_shim "shim: no retry when there is no frozen instance to kill" 125 1 "gone" "open failed *$" \
+    FAKE_MODE=quit FAKE_OPEN_FAIL=1 -- --wait
+
+# Waits for the second launch's fake app, and makes it the one expect_inst
+# checks.
+second_inst() {
+    for _ in $(seq 1 100); do
+        inst="$(sed -n 2p "$FAKE_PIDFILE" 2>/dev/null)"
+        [ -n "$inst" ] && return
+        sleep 0.1
+    done
+}
+
+# The shim is stopped during the retry: that instance is cleaned up too.
+for delay in 0 2; do
+    bg_shim frozen FAKE_OPEN_FAIL=1 FAKE_OPEN_FAIL2=0 FAKE_OPEN_DELAY2=$delay
+    second_inst
+    kill -TERM "$shim_pid"
+    expect_inst gone "shim: SIGTERM during the retry kills its instance (open takes $delay s)" 143
+
+    bg_shim frozen FAKE_OPEN_FAIL=1 FAKE_OPEN_FAIL2=0 FAKE_OPEN_DELAY2=$delay
+    second_inst
+    kill -KILL -- "-$shim_pid"
+    expect_inst gone "shim: SIGKILL during the retry kills its instance (open takes $delay s)" 137
+done
+
+# SIGTERM while the shim is cleaning up (here, looking for 2 s for an
+# instance that has quit): the shim stops, and does not retry.
+bg_shim quit FAKE_OPEN_FAIL=1
+sleep 1
+kill -TERM -- "-$shim_pid"
+expect_inst gone "shim: SIGTERM during the cleanup stops the shim" 143
 
 # open fails, but the instance starts all the same: it is left alone.
 bg_shim started FAKE_OPEN_FAIL=1 FAKE_OPEN_DELAY=1
