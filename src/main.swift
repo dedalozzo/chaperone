@@ -23,7 +23,7 @@
 // The `chaperone` shim (a bash script at the root of the repo) calls
 //
 //     open -n -g -a ~/Applications/Chaperone.app --env K=V … \
-//          --args [--cwd DIR] [--log FILE] [--status FILE] -- /abs/script [args…]
+//          --args [--run ID] [--cwd DIR] [--log FILE] [--status FILE] -- /abs/script [args…]
 //
 // `-n` gives each run its own instance, `-g` keeps it in the background, and
 // Info.plist sets LSBackgroundOnly, so the app never has a window, a Dock icon
@@ -131,11 +131,14 @@ struct Options {
     var error: String?
 }
 
-/// Parses `[--cwd DIR] [--log FILE] [--status FILE] -- /abs/script [args…]`.
+/// Parses `[--run ID] [--cwd DIR] [--log FILE] [--status FILE] -- /abs/script [args…]`.
 ///
 /// Everything after `--` (or after the first argument that is not an
 /// option) belongs to the script, even if it starts with `-`. Never exits:
 /// problems are recorded in `Options.error`.
+///
+/// `--run ID` is ignored: it is there for the shim, which recognizes the
+/// instance it launched by finding the ID in its process arguments.
 func parse(_ argv: [String]) -> Options {
     var o = Options()
     var i = 0
@@ -156,6 +159,7 @@ func parse(_ argv: [String]) -> Options {
         case "--cwd": o.cwd = value(a)
         case "--log": o.log = value(a)
         case "--status": o.status = value(a)
+        case "--run": _ = value(a)
         case "--":
             i += 1
             if i < argv.count {

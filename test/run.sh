@@ -122,6 +122,8 @@ fi
 
 expect_exit "the script is found without -- before it" 3 "$allowed/ok.sh"
 
+expect_exit "--run ID (the shim's name for the run) is accepted and ignored" 3 --run 1-2-3 -- "$allowed/ok.sh"
+
 script "$allowed/stdin.sh" 'if read -r line; then echo "read:$line"; else echo eof; fi'
 expect_exit "stdin is /dev/null" 0 -- "$allowed/stdin.sh" < /etc/hosts
 grep -q '^eof$' "$log" && ok "the script reads end-of-file from stdin" \
@@ -349,10 +351,16 @@ expect_shim "shim: a symlinked --status is a usage error" 2 --status "$work/shim
 
 # A stand-in for `open` and for the app, so nothing goes through
 # LaunchServices. The fake open starts the fake app with the arguments after
-# --args. The fake app appends its pid to $FAKE_PIDFILE, then, with
+# --args, then, with FAKE_OPEN_FAIL=1, fails, as the real one does with error
+# -600 while leaving the instance frozen; FAKE_OPEN_DELAY makes it take that
+# many seconds to return. Like a real instance, the fake app is in a process
+# group of its own (set -m), so killing the shim's does not kill it, and it
+# inherits none of the shim's descriptors (8 is its watchdog's pipe). The fake app appends its pid to $FAKE_PIDFILE, then, with
 # FAKE_MODE=frozen, stops itself the way an instance LaunchServices never
-# resumes sits stopped; with FAKE_MODE=started, it writes app=<pid> to the
-# status file, as the real app does first, and stays up a few seconds.
+# resumes sits stopped (for good: if it is stopped when the fake open is
+# killed, the kernel sends it SIGHUP and SIGCONT, which launchd's children
+# never get); with FAKE_MODE=started, it writes app=<pid> to the
+# status file, as the real app does first, and stays up a while (after FAKE_START_DELAY seconds).
 fake_app="$work/fake/Chaperone.app"
 mkdir -p "$fake_app/Contents/MacOS"
 script "$work/fake/open" \
@@ -360,15 +368,20 @@ script "$work/fake/open" \
     '  case "$1" in -a) app="$2"; shift ;; --args) shift; break ;; esac' \
     '  shift' \
     'done' \
-    '"$app/Contents/MacOS/chaperone-app" "$@" </dev/null >/dev/null 2>&1 &'
+    'set -m' \
+    '"$app/Contents/MacOS/chaperone-app" "$@" </dev/null >/dev/null 2>&1 8>&- 9<&- &' \
+    'set +m' \
+    'sleep "${FAKE_OPEN_DELAY:-0}"' \
+    'exit "${FAKE_OPEN_FAIL:-0}"'
 script "$fake_app/Contents/MacOS/chaperone-app" \
     'echo $$ >> "$FAKE_PIDFILE"' \
     'case "$FAKE_MODE" in' \
-    '  frozen) kill -STOP $$ ;;' \
+    '  frozen) trap "" HUP; while :; do kill -STOP $$; done ;;' \
     '  started)' \
+    '    sleep "${FAKE_START_DELAY:-0}"' \
     '    while [ "$1" != --status ]; do shift; done' \
     '    echo "app=$$" >> "$2"' \
-    '    sleep 5 ;;' \
+    '    sleep 10 ;;' \
     'esac'
 export FAKE_PIDFILE="$work/fake/pids"
 
@@ -407,8 +420,7 @@ gone() {
 st="$work/fake/status"
 
 # Decoys that must survive: a frozen instance of another run (another status
-# file), and one with this run's very arguments that is older than this
-# call's launch.
+# file), and one with this run's very options, of an earlier call.
 # Each is started in a subshell that exits at once, so it is launchd's
 # child, like a real instance, and not this script's (see alive).
 fstatus="$st"
@@ -418,8 +430,8 @@ start_decoy() {
     ( FAKE_MODE=frozen "$fake_app/Contents/MacOS/chaperone-app" "$@" </dev/null >/dev/null 2>&1 & )
     fake_pid
 }
-other="$(start_decoy --cwd "$work" --log "$flog" --status "$work/fake/other-status" -- "$allowed/ok.sh")"
-older="$(start_decoy --cwd "$work" --log "$flog" --status "$fstatus" -- "$allowed/ok.sh")"
+other="$(start_decoy --run 1-1-1 --cwd "$work" --log "$flog" --status "$work/fake/other-status" -- "$allowed/ok.sh")"
+older="$(start_decoy --run 1-1-2 --cwd "$work" --log "$flog" --status "$fstatus" -- "$allowed/ok.sh")"
 
 rm -f "$FAKE_PIDFILE"
 err="$(CHAPERONE_START_LIMIT=1 fake_shim frozen --wait --cwd "$work" --log "$flog" --status "$fstatus" \
@@ -478,6 +490,103 @@ else
     not_ok "shim: SIGTERM to a waiting shim leaves an instance that has started running" "exit $code, pid $started_pid"
 fi
 [ -n "$started_pid" ] && kill -KILL "$started_pid" 2>/dev/null
+
+# Starts the shim in the background against the fake app and open, in a
+# process group of its own (set -m), sets $shim_pid, and waits for the fake
+# app: bg_shim MODE [VAR=VALUE...]
+bg_shim() {
+    local mode="$1"
+    shift
+    rm -f "$FAKE_PIDFILE" "$fstatus"
+    set -m
+    env FAKE_MODE="$mode" CHAPERONE_APP="$fake_app" CHAPERONE_OPEN="$work/fake/open" "$@" \
+        "$shim" --wait --cwd "$work" --log "$flog" --status "$fstatus" -- "$allowed/ok.sh" >/dev/null 2>&1 &
+    shim_pid=$!
+    set +m
+    inst="$(fake_pid)"
+}
+
+# expect_inst gone|alive DESC CODE: the fake instance ends, or lives on, and
+# the shim exits with CODE. Cleans the instance up.
+expect_inst() {
+    local want="$1" desc="$2" code="$3" got
+    wait "$shim_pid" 2>/dev/null
+    got=$?
+    if [ "$got" = "$code" ] && [ -n "$inst" ] && "$want" "$inst"; then
+        ok "$desc"
+    else
+        not_ok "$desc" "exit $got, pid $inst, expected exit $code and the instance $want"
+    fi
+    [ -z "$inst" ] || kill -KILL "$inst" 2>/dev/null
+}
+
+# open fails but leaves a frozen instance behind (error -600). This is how
+# nearly all frozen instances come about.
+for wait_flag in --wait ""; do
+    rm -f "$FAKE_PIDFILE"
+    err="$(FAKE_OPEN_FAIL=1 fake_shim frozen $wait_flag --cwd "$work" --log "$flog" --status "$fstatus" \
+        -- "$allowed/ok.sh" 2>&1 >/dev/null)"
+    code=$?
+    frozen="$(fake_pid)"
+    desc="shim: an instance that a failed open leaves frozen is killed (${wait_flag:-no --wait})"
+    if [ "$code" = 125 ] && [ -n "$frozen" ] && gone "$frozen" \
+        && echo "$err" | grep -q 'open failed' && echo "$err" | grep -q "killed .* (pid $frozen)"; then
+        ok "$desc"
+    else
+        not_ok "$desc" "exit $code, pid $frozen, stderr: $err"
+        [ -n "$frozen" ] && kill -KILL "$frozen" 2>/dev/null
+    fi
+done
+
+# open fails, but the instance starts all the same: it is left alone.
+bg_shim started FAKE_OPEN_FAIL=1 FAKE_OPEN_DELAY=1
+kill -TERM "$shim_pid"   # arrives while open runs, or after: the app has started either way
+expect_inst alive "shim: an instance that has started is left alone when open fails" 143
+
+# The stop signals while open is still running.
+bg_shim frozen FAKE_OPEN_DELAY=2
+kill -TERM "$shim_pid"
+expect_inst gone "shim: SIGTERM while open is running kills the instance" 143
+
+# As an agent tool stops a command: SIGTERM to the process group, and SIGKILL
+# soon after.
+bg_shim frozen
+sleep 1
+kill -TERM -- "-$shim_pid"; sleep 0.05; kill -KILL -- "-$shim_pid" 2>/dev/null
+wait "$shim_pid" 2>/dev/null
+expect_inst gone "shim: SIGTERM then SIGKILL to its process group leaves no frozen instance" "$?"
+
+# SIGKILL alone, so no trap runs: the watchdog does it.
+bg_shim frozen
+sleep 1
+kill -KILL -- "-$shim_pid"
+expect_inst gone "shim: SIGKILL to its process group leaves no frozen instance" 137
+
+bg_shim frozen FAKE_OPEN_DELAY=3
+kill -KILL -- "-$shim_pid"
+expect_inst gone "shim: SIGKILL while open is running leaves no frozen instance" 137
+
+# The caller deletes the run's folder as soon as the shim is dead: the
+# watchdog must still see that the app had started. (SIGSTOP holds the shim
+# so that it cannot see app= and dismiss the watchdog first.)
+bg_shim started FAKE_START_DELAY=2
+kill -STOP "$shim_pid"
+for _ in $(seq 1 50); do grep -q '^app=' "$fstatus" 2>/dev/null && break; sleep 0.1; done
+rm -f "$fstatus"
+kill -KILL -- "-$shim_pid"
+sleep 1
+expect_inst alive "shim: an instance that has started survives SIGKILL and a deleted status file" 137
+
+# No watchdog outlives the launch: pgrep -f sees it under the shim's own
+# arguments, as it is a fork of it.
+bg_shim started
+for _ in $(seq 1 50); do grep -q '^app=' "$fstatus" 2>/dev/null && break; sleep 0.1; done
+sleep 2
+shims="$(pgrep -f -- "--status $fstatus " | grep -vx "$inst" | grep -vx "$shim_pid")"
+[ -z "$shims" ] && ok "shim: the watchdog quits once the app has started" \
+    || not_ok "shim: the watchdog quits once the app has started" "still there: $shims"
+kill -TERM "$shim_pid"
+expect_inst alive "shim: SIGTERM after that leaves the instance running" 143
 
 # --- Summary -----------------------------------------------------------------
 
